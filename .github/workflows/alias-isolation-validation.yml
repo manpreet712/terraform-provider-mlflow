@@ -44,7 +44,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          make testacc TF_CLI=terraform TF_CLI_VERSION=1.17.3 TESTARGS="-run '^TestAccRegisteredModelAliasResource_(basic|drift)$' -v" | tee acceptance.log
+          TF_CLI_VERSION=1.17.3 hack/testacc.sh terraform -run '^TestAccRegisteredModelAliasResource_(basic|drift)
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          log = Path("acceptance.log").read_text(errors="replace")
+          root = "TestAccRegisteredModelAliasResource_"
+          places = ("plain/plain", "auth/admin", "auth/non-admin",
+                    "authws/default-workspace", "authws/own-workspace")
+          expected = {root + test + "/" + place
+                      for test in ("basic", "drift") for place in places}
+          passed = set(re.findall(r"--- PASS: (TestAccRegisteredModelAliasResource_\S+)", log))
+          missing = expected - passed
+          if missing or "18 passed, 0 skipped, 0 failed" not in log:
+              raise SystemExit("Focused acceptance evidence incomplete: " + ", ".join(sorted(missing)))
+          print("Verified all 10 lifecycle/drift leaf cases (18 test/subtest passes; no skips or failures).")
+          PY
+      - name: Show test server logs on failure
+        if: failure()
+        run: hack/server.sh logs
+      - name: Stop the disposable test servers
+        if: always()
+        run: make server-down
+ -v | tee acceptance.log
           python3 - <<'PY'
           import re
           from pathlib import Path
