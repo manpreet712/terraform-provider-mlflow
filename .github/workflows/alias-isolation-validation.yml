@@ -1,0 +1,68 @@
+name: Alias isolation validation
+on:
+  push:
+    branches: [ci/alias-isolation]
+    paths:
+      - '.github/workflows/alias-isolation-validation.yml'
+      - 'internal/provider/registered_model_alias_resource_test.go'
+permissions:
+  contents: read
+concurrency:
+  group: alias-isolation-validation
+  cancel-in-progress: true
+jobs:
+  acceptance:
+    name: Focused alias lifecycle and drift (MLflow 3.18.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MLFLOW_VERSION: 3.18.1
+      MLFLOW_ACC_SERVERS: plain,auth,authws
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - name: Verify formatting and compile the test package
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=internal/provider/registered_model_alias_resource_test.go
+          gofmt -d "$file"
+          test -z "$(gofmt -l "$file")"
+          go test ./internal/provider -run '^$'
+      - name: Start disposable MLflow test servers
+        run: make server-up
+      - name: Run and verify the exact acceptance cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          make testacc TF_CLI=terraform TF_CLI_VERSION=1.17.3 TESTARGS="-run '^TestAccRegisteredModelAliasResource_(basic|drift)$' -v" | tee acceptance.log
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          log = Path("acceptance.log").read_text(errors="replace")
+          root = "TestAccRegisteredModelAliasResource_"
+          places = ("plain/plain", "auth/admin", "auth/non-admin",
+                    "authws/default-workspace", "authws/own-workspace")
+          expected = {root + test + "/" + place
+                      for test in ("basic", "drift") for place in places}
+          passed = set(re.findall(r"--- PASS: (TestAccRegisteredModelAliasResource_\S+)", log))
+          missing = expected - passed
+          if missing or "18 passed, 0 skipped, 0 failed" not in log:
+              raise SystemExit("Focused acceptance evidence incomplete: " + ", ".join(sorted(missing)))
+          print("Verified all 10 lifecycle/drift leaf cases (18 test/subtest passes; no skips or failures).")
+          PY
+      - name: Show test server logs on failure
+        if: failure()
+        run: hack/server.sh logs
+      - name: Stop the disposable test servers
+        if: always()
+        run: make server-down
